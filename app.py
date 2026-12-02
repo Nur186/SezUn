@@ -22,8 +22,36 @@ except ImportError:  # python app.py from the project folder
     from ocr import OCRUnavailableError, read_text
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 detector: ObjectDetector | None = None
 comparison_detectors: dict[str, ObjectDetector] = {}
+
+
+class InvalidCameraFrame(ValueError):
+    """Raised when a request does not contain a supported camera image."""
+
+
+def decode_camera_frame(payload: dict):
+    """Validate and decode an in-memory JPEG, PNG, or WebP data URL."""
+    image_data = payload.get("image")
+    if not isinstance(image_data, str) or "," not in image_data:
+        raise InvalidCameraFrame("Камерадан кадр алынбады.")
+    media_type, encoded = image_data.split(",", 1)
+    if media_type not in {"data:image/jpeg;base64", "data:image/png;base64", "data:image/webp;base64"}:
+        raise InvalidCameraFrame("Қолдау көрсетілмейтін кескін форматы.")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, base64.binascii.Error) as error:
+        raise InvalidCameraFrame("Кескін деректері қате.") from error
+    frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise InvalidCameraFrame("Камерадан дұрыс кескін алынбады.")
+    return frame
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify(error="Кадр тым үлкен. Камера ажыратымдылығын төмендетіп көріңіз."), 413
 
 
 @app.get("/")
@@ -35,15 +63,9 @@ def home():
 def detect():
     global detector
     payload = request.get_json(silent=True) or {}
-    image_data = payload.get("image", "")
     language = normalize_language(payload.get("language", "kk"))
-    if not image_data.startswith("data:image/") or "," not in image_data:
-        return jsonify(error="Камерадан кадр алынбады."), 400
     try:
-        raw = base64.b64decode(image_data.split(",", 1)[1], validate=True)
-        frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if frame is None:
-            raise ValueError("Invalid image")
+        frame = decode_camera_frame(payload)
         if detector is None:
             detector = ObjectDetector(MODEL_NAME)
         started = perf_counter()
@@ -59,27 +81,25 @@ def detect():
             "position": get_position(item, frame.shape[1], language),
             "message": make_guidance(item, frame.shape[1], frame.shape[0], language),
         } for item in found[:8]])
-    except Exception as error:
+    except InvalidCameraFrame as error:
+        return jsonify(error=str(error)), 400
+    except Exception:
         logging.exception("Кадрды өңдеу сәтсіз аяқталды")
-        return jsonify(error=f"Кадр өңделмеді: {error}"), 500
+        return jsonify(error="Кадрды өңдеу мүмкін болмады. Сервердің іске қосылғанын тексеріңіз."), 500
 
 
 @app.post("/read-text")
 def read_camera_text():
     """Run OCR only when the user asks to read the current camera frame."""
     payload = request.get_json(silent=True) or {}
-    image_data = payload.get("image", "")
-    if not image_data.startswith("data:image/") or "," not in image_data:
-        return jsonify(error="Камерадан кадр алынбады."), 400
     try:
-        raw = base64.b64decode(image_data.split(",", 1)[1], validate=True)
-        frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if frame is None:
-            raise ValueError("Invalid image")
+        frame = decode_camera_frame(payload)
         lines = read_text(frame)
         return jsonify(lines=lines, text="\n".join(line["text"] for line in lines))
     except OCRUnavailableError as error:
         return jsonify(error=str(error)), 503
+    except InvalidCameraFrame as error:
+        return jsonify(error=str(error)), 400
     except Exception:
         logging.exception("Мәтінді тану сәтсіз аяқталды")
         return jsonify(error="Мәтінді тану мүмкін болмады. Сервер журналын тексеріңіз."), 500
@@ -87,19 +107,13 @@ def read_camera_text():
 
 @app.post("/compare")
 def compare():
-    """Run the same frame through the two bundled COCO pretrained models."""
+    """Run one frame through the comparison models and return every detection."""
     payload = request.get_json(silent=True) or {}
-    image_data = payload.get("image", "")
     language = normalize_language(payload.get("language", "kk"))
-    if not image_data.startswith("data:image/") or "," not in image_data:
-        return jsonify(error="Камерадан кадр алынбады."), 400
     try:
-        raw = base64.b64decode(image_data.split(",", 1)[1], validate=True)
-        frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if frame is None:
-            raise ValueError("Invalid image")
+        frame = decode_camera_frame(payload)
         results = []
-        for model_name in ("yolov8n.pt", "yolov8s.pt"):
+        for model_name in ("yolov8n.pt", "yolov8s.pt", "yolo26n.pt"):
             model = comparison_detectors.get(model_name)
             if model is None:
                 model = comparison_detectors[model_name] = ObjectDetector(model_name)
@@ -110,12 +124,17 @@ def compare():
                 "model": model_name.replace(".pt", ""),
                 "inference_ms": round(elapsed_ms, 1),
                 "count": len(found),
-                "top": [{
+                "objects": [{
                     "label": localized_label(item.label, language),
+                    "class_name": item.label,
                     "confidence": round(item.confidence, 2),
-                } for item in found[:3]],
+                    "position": get_position(item, frame.shape[1], language),
+                    "box": list(item.box),
+                } for item in found],
             })
         return jsonify(models=results)
+    except InvalidCameraFrame as error:
+        return jsonify(error=str(error)), 400
     except Exception:
         logging.exception("Модельдерді салыстыру сәтсіз аяқталды")
         return jsonify(error="Модельдерді салыстыру мүмкін болмады. Сервер журналын тексеріңіз."), 500
